@@ -266,8 +266,9 @@ async fn open_file(
         options = options.with_file_size(size);
     }
 
-    // Do not override or cache footers when the caller explicitly supplied a footer or external DType.
-    if options.has_external_schema_or_footer() {
+    // A missing listing size would give every version of this path the same cache key,
+    // even when the caller passes a new size via with_file_size.
+    if file.size.is_none() || options.has_external_schema_or_footer() {
         return options.open(source).await;
     }
 
@@ -354,6 +355,7 @@ mod tests {
     use vortex_array::expr::lit;
     use vortex_array::expr::root;
     use vortex_array::expr::stats::Stat;
+    use vortex_array::stream::ArrayStreamExt;
     use vortex_buffer::Alignment;
     use vortex_buffer::ByteBuffer;
     use vortex_buffer::ByteBufferMut;
@@ -364,6 +366,7 @@ mod tests {
     use vortex_io::filesystem::FileListing;
     use vortex_io::filesystem::FileSystem;
     use vortex_io::session::RuntimeSession;
+    use vortex_layout::layouts::flat::writer::FlatLayoutStrategy;
     use vortex_layout::session::LayoutSession;
     use vortex_scan::DataSource;
     use vortex_scan::ScanRequest;
@@ -374,8 +377,10 @@ mod tests {
     use super::MultiFileDataSource;
     use super::MultiFileSession;
     use super::MultiFileSessionExt;
+    use super::open_file;
     use crate::Footer;
     use crate::WriteOptionsSessionExt;
+    use crate::encryption::EncryptionAlgorithm;
     use crate::encryption::EncryptionKey;
     use crate::encryption::FileDecryption;
     use crate::encryption::FileEncryption;
@@ -531,14 +536,12 @@ mod tests {
     }
 
     #[rstest]
-    #[case::reopen_encrypted_gcm(Some(crate::encryption::EncryptionAlgorithm::AesGcm))]
-    #[case::reopen_encrypted_milvus_ctr(Some(
-        crate::encryption::EncryptionAlgorithm::MilvusAesGcmCtr
-    ))]
+    #[case::reopen_encrypted_gcm(Some(EncryptionAlgorithm::AesGcm))]
+    #[case::reopen_encrypted_milvus_ctr(Some(EncryptionAlgorithm::MilvusAesGcmCtr))]
     #[case::cached_plaintext_in_mixed_mode(None)]
     #[tokio::test]
     async fn decryption_isolates_the_session_footer_cache(
-        #[case] algorithm: Option<crate::encryption::EncryptionAlgorithm>,
+        #[case] algorithm: Option<EncryptionAlgorithm>,
     ) -> VortexResult<()> {
         let session = test_session();
         let key = EncryptionKey::from([42; 32]);
@@ -805,6 +808,63 @@ mod tests {
         Ok(())
     }
 
+    #[rstest]
+    #[case::gcm(EncryptionAlgorithm::AesGcm)]
+    #[case::ctr(EncryptionAlgorithm::MilvusAesGcmCtr)]
+    #[tokio::test]
+    async fn unknown_listing_size_skips_footer_cache(
+        #[case] algorithm: EncryptionAlgorithm,
+        #[values(8, 16)] new_rows: i32,
+    ) -> VortexResult<()> {
+        let session = test_session();
+        let key = EncryptionKey::from([19; 32]);
+        let enc = FileEncryption::new(KeyConfig::new(key.clone(), b"k".as_slice()))
+            .with_algorithm(algorithm);
+        let dec = FileDecryption::new(Arc::new(key));
+        let store = Arc::new(MapFs {
+            files: Default::default(),
+            reads: Default::default(),
+            shared_uri: None,
+        });
+        let fs = Arc::clone(&store) as Arc<dyn FileSystem>;
+        let listing = FileListing {
+            path: "part.vortex".into(),
+            size: None,
+        };
+        for range in [2048..2056, 4096..4096 + new_rows] {
+            let expected = PrimitiveArray::from_iter(range).into_array();
+            let mut bytes = ByteBufferMut::empty();
+            session
+                .write_options()
+                .with_strategy(Arc::new(
+                    FlatLayoutStrategy::default().with_inline_array_node(true),
+                ))
+                .with_encryption(enc.clone())
+                .write(&mut bytes, expected.to_array_stream())
+                .await?;
+            let size = bytes.len() as u64;
+            let previous = store
+                .files
+                .write()
+                .insert(listing.path.clone(), bytes.freeze());
+            if let Some(previous) = previous {
+                assert_eq!(previous.len() as u64 == size, new_rows == 8);
+            }
+            let dec = dec.clone();
+            let file = open_file(
+                &fs,
+                Some(Arc::downgrade(&fs)),
+                &listing,
+                &session,
+                &move |_, opts| opts.with_decryption(dec.clone()).with_file_size(size),
+            )
+            .await?;
+            let actual = file.scan()?.into_array_stream()?.read_all().await?;
+            assert_arrays_eq!(actual, expected);
+        }
+        Ok(())
+    }
+
     #[tokio::test]
     async fn multi_file_cache_skips_explicit_footer() -> VortexResult<()> {
         let session = test_session();
@@ -873,8 +933,6 @@ mod tests {
 
     #[tokio::test]
     async fn multi_file_reads_mixed_gcm_and_milvus_ctr_files_under_same_key() -> VortexResult<()> {
-        use crate::encryption::EncryptionAlgorithm;
-
         let session = test_session();
         let key = EncryptionKey::from([19; 32]);
         let gcm_enc = FileEncryption::new(KeyConfig::new(key.clone(), b"k".as_slice()))

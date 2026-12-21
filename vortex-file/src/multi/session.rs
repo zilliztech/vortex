@@ -114,7 +114,8 @@ impl FooterCacheKey {
 /// Session state for multi-file scanning.
 ///
 /// Provides a shared, in-memory footer cache so that repeated scans over the same immutable files
-/// avoid redundant footer I/O. Cached entries assume that a file at a given filesystem, path, and
+/// avoid redundant footer I/O. Listings without a file size bypass this cache.
+/// Cached entries assume that a file at a given filesystem, path, and
 /// byte size is immutable for the lifetime of the session; replacing an object in place with
 /// another object of the exact same byte size at the same path can retain the previously cached
 /// footer. The cache is bounded by size and lives as long as the
