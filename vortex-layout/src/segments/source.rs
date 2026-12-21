@@ -51,7 +51,8 @@ pub trait SegmentSource: 'static + Send + Sync {
     }
 }
 
-pub(super) fn slice_segment_future(
+#[doc(hidden)]
+pub fn slice_segment_future(
     future: SegmentFuture,
     id: SegmentId,
     range: Range<usize>,

@@ -96,11 +96,15 @@ impl VortexWriteOptions {
         }
     }
 
-    /// Encrypt the data and footer of this file with one AES-GCM key.
+    /// Encrypt the data and footer of this file with one key according to `encryption`.
     ///
-    /// The writer bounds random-nonce encryptions within this file. Prefer a fresh key per
-    /// file. If reusing keys, callers must rotate each key before exceeding 2^32 invocations
-    /// across all files, writers and retries combined.
+    /// Metadata segments are always encrypted with AES-GCM. Data segments use AES-GCM by default,
+    /// or unauthenticated AES-CTR under
+    /// [`EncryptionAlgorithm::MilvusAesGcmCtr`](crate::encryption::EncryptionAlgorithm::MilvusAesGcmCtr).
+    ///
+    /// The writer bounds segments within this file. Prefer a fresh key per file. If reusing keys,
+    /// callers must rotate each key before exceeding 2^32 AES-GCM segment encryptions across all
+    /// files, writers, and retries combined.
     pub fn with_encryption(mut self, encryption: FileEncryption) -> Self {
         self.encryption = Some(encryption);
         self
@@ -273,7 +277,9 @@ impl VortexWriteOptions {
         );
 
         if let Some(cipher) = &cipher {
-            footer = footer.with_encryption_spec(cipher.spec().clone())?;
+            footer = footer
+                .with_encryption_spec(cipher.spec().clone())?
+                .with_verified_credential(cipher.verified_credential());
         }
 
         let mut serializer = footer

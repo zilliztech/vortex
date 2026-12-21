@@ -116,10 +116,9 @@ impl VortexOpenOptions {
         self.decryption.as_ref()
     }
 
-    /// Whether the caller explicitly supplied a footer or an external `DType` (`with_footer` sets
-    /// `self.dtype` too).
+    /// Whether the caller explicitly supplied a footer or an external `DType`.
     pub(crate) fn has_external_schema_or_footer(&self) -> bool {
-        self.dtype.is_some()
+        self.dtype.is_some() || self.footer.is_some()
     }
 
     /// Configure the initial read size for the Vortex file.
@@ -184,8 +183,13 @@ impl VortexOpenOptions {
     ///
     /// If this is provided, then the Vortex file can be opened without performing any I/O.
     /// Once open, the [`Footer`] can be accessed via [`crate::VortexFile::footer`].
+    ///
+    /// Callers must ensure the supplied footer matches the exact immutable file or object version
+    /// being opened. For [`EncryptionAlgorithm::MilvusAesGcmCtr`](crate::encryption::EncryptionAlgorithm::MilvusAesGcmCtr)
+    /// files, cached footers verify that the reopening credentials match the footer's authenticated
+    /// credentials, but data segments carry no MAC to detect substituting a different file with an
+    /// identical layout.
     pub fn with_footer(mut self, footer: Footer) -> Self {
-        self.dtype = Some(footer.layout().dtype().clone());
         self.footer = Some(footer);
         self
     }
@@ -276,11 +280,11 @@ impl VortexOpenOptions {
         let mut opts = self.with_initial_read_size(0);
 
         let footer = match opts.footer.take() {
-            Some(footer) => {
+            Some(footer) if !footer.needs_physical_verification() => {
                 footer.validate_file_size(opts.file_size.unwrap_or(buffer.len() as u64))?;
                 footer
             }
-            None => opts.read_footer(&buffer, &resolver).await?,
+            _ => opts.read_footer(&buffer, &resolver).await?,
         };
 
         let segment_source = Arc::new(BufferSegmentSource::new(
@@ -299,20 +303,24 @@ impl VortexOpenOptions {
     }
 
     /// An API for opening a [`VortexFile`] using any [`VortexReadAt`] implementation.
-    pub async fn open_read<R: VortexReadAt + Clone>(self, reader: R) -> VortexResult<VortexFile> {
+    pub async fn open_read<R: VortexReadAt + Clone>(
+        mut self,
+        reader: R,
+    ) -> VortexResult<VortexFile> {
         let metrics_registry = self
             .metrics_registry
             .clone()
             .unwrap_or_else(|| Arc::new(DefaultMetricsRegistry::default()));
 
         let resolver = CipherResolver::new(self.decryption.clone());
-        let footer = if let Some(footer) = self.footer {
-            if let Some(file_size) = self.file_size {
-                footer.validate_file_size(file_size)?;
+        let footer = match self.footer.take() {
+            Some(footer) if !footer.needs_physical_verification() => {
+                if let Some(file_size) = self.file_size {
+                    footer.validate_file_size(file_size)?;
+                }
+                footer
             }
-            footer
-        } else {
-            self.read_footer(&reader, &resolver).await?
+            _ => self.read_footer(&reader, &resolver).await?,
         };
 
         let cache_plaintext = !footer.encryption_specs().is_empty()

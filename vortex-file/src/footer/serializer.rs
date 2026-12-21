@@ -105,16 +105,21 @@ impl FooterSerializer {
     /// This is required to serialize the footer of a file with encrypted segments, so that a
     /// standalone footer does not leak the file's metadata in plaintext.
     ///
-    /// Callers must supply the original file's key bytes and exact `aad_prefix` (if bound):
-    /// because [`Footer`] does not retain raw key or external prefix bytes, matching
-    /// `key_metadata` and prefix presence cannot verify credential equality.
+    /// Callers must supply the original file's key bytes and exact `aad_prefix` (if bound). For
+    /// [`EncryptionAlgorithm::MilvusAesGcmCtr`](crate::encryption::EncryptionAlgorithm::MilvusAesGcmCtr)
+    /// footers, credential equality is verified against the footer's authenticated in-memory
+    /// fingerprint; for [`EncryptionAlgorithm::AesGcm`](crate::encryption::EncryptionAlgorithm::AesGcm),
+    /// only `key_metadata` and prefix presence are checked here (a mismatch is detected on data
+    /// decryption).
     pub fn with_encryption(self, encryption: &FileEncryption) -> VortexResult<Self> {
         encryption.validate()?;
         // Readers require the footer segments to be protected by the footer's own footer key
         // spec, so reuse it when the footer describes an encrypted file.
         let footer_cipher = match self.footer.encryption_specs().first() {
             Some(spec) if spec.key_metadata() == encryption.footer_key().key_metadata() => {
-                encryption.cipher_for_spec(spec)?
+                let cipher = encryption.cipher_for_spec(spec)?;
+                self.footer.verify_cipher_credentials(&cipher)?;
+                cipher
             }
             Some(_) => vortex_bail!(
                 "The footer key of the FileEncryption does not match the footer's footer key"

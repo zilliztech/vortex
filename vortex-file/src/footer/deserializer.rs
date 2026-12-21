@@ -287,7 +287,12 @@ impl FooterDeserializer {
             dtype,
             file_stats,
             &self.session,
-        )?;
+        )?
+        .with_verified_credential(
+            cipher
+                .as_deref()
+                .and_then(SegmentCipher::verified_credential),
+        );
         if footer.encryption_specs().first() != encrypted.then_some(&postscript.footer.encryption) {
             vortex_bail!("Footer key does not match the postscript encryption spec");
         }

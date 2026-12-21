@@ -100,6 +100,7 @@ impl VortexFile {
                     .cipher(spec)
                     .await?
                     .ok_or_else(|| vortex_err!("Missing file encryption key"))?;
+                footer.verify_cipher_credentials(&cipher)?;
                 let segment_source =
                     decrypting_segment_source(source, cipher, &footer, plaintext_cache)?;
                 let reader_context = encrypted_reader_context(&segment_source);
@@ -153,6 +154,10 @@ impl VortexFile {
     ///
     /// This may spawn a background I/O driver that will exit when the returned segment source
     /// is dropped.
+    ///
+    /// For encrypted files, this source returns plaintext. A cache wrapped around it can store
+    /// decrypted segments. Use [`crate::VortexOpenOptions::with_segment_cache`] to cache
+    /// ciphertext by default.
     pub fn segment_source(&self) -> Arc<dyn SegmentSource> {
         Arc::clone(&self.segment_source)
     }

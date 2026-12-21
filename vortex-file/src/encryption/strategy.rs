@@ -22,17 +22,17 @@ use vortex_layout::sequence::SequencePointer;
 use vortex_session::VortexSession;
 
 use crate::encryption::Encrypted;
-use crate::encryption::NONCE_TAG_LEN;
 use crate::encryption::SegmentCipher;
 use crate::encryption::SegmentRole;
 
-// Reserve an invocation for dtype, layout, statistics and footer.
+// Reserve four segment slots for dtype, layout, statistics, and footer under a shared
+// conservative file-format bound across encryption algorithms.
 const MAX_ENCRYPTED_SEGMENTS: u64 = (1u64 << 32) - 4;
 
 fn validate_segment_id(id: SegmentId) -> VortexResult<()> {
     vortex_ensure!(
         u64::from(*id) < MAX_ENCRYPTED_SEGMENTS,
-        "Encrypted file exceeds its AES-GCM invocation limit"
+        "Encrypted file exceeds its segment limit"
     );
     Ok(())
 }
@@ -45,9 +45,10 @@ pub(crate) struct EncryptingStrategy {
 
 impl EncryptingStrategy {
     pub(crate) fn new(child: Arc<dyn LayoutStrategy>, cipher: SegmentCipher) -> Self {
+        let overhead = cipher.data_overhead();
         let seal: SegmentSeal = Arc::new(move |segment_id, buffers| {
             validate_segment_id(segment_id)?;
-            let stored_len = buffers.iter().try_fold(NONCE_TAG_LEN, |total, buffer| {
+            let stored_len = buffers.iter().try_fold(overhead, |total, buffer| {
                 total
                     .checked_add(buffer.len())
                     .ok_or_else(|| vortex_err!("Encrypted segment length overflow"))
