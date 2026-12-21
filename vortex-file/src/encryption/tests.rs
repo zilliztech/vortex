@@ -18,6 +18,7 @@ use vortex_buffer::ByteBuffer;
 use vortex_buffer::ByteBufferMut;
 use vortex_error::VortexResult;
 use vortex_io::session::RuntimeSession;
+use vortex_layout::segments::RangeReadCapability;
 use vortex_layout::segments::SegmentCache;
 use vortex_layout::segments::SegmentId;
 use vortex_layout::session::LayoutSession;
@@ -385,7 +386,7 @@ async fn plaintext_cache_stores_decrypted_segments_and_isolates_modes(
         usize::try_from(seg.offset)?..usize::try_from(seg.offset + u64::from(seg.length))?,
     );
 
-    // Default mode caches ciphertext under segment id 0 and never leaks plaintext to an outer cache.
+    // The default segment cache sits below decryption and stores ciphertext under segment id 0.
     let cipher_cache = Arc::new(RecordingCache::default());
     let file = session
         .open_options()
@@ -404,10 +405,8 @@ async fn plaintext_cache_stores_decrypted_segments_and_isolates_modes(
     assert_eq!(cached_cipher.as_slice(), ciphertext.as_slice());
 
     let expected_cap = match algorithm {
-        EncryptionAlgorithm::MilvusAesGcmCtr => {
-            vortex_layout::segments::RangeReadCapability::RangeUncached
-        }
-        _ => vortex_layout::segments::RangeReadCapability::FullOnly,
+        EncryptionAlgorithm::MilvusAesGcmCtr => RangeReadCapability::Plain,
+        _ => RangeReadCapability::FullOnly,
     };
     assert_eq!(
         file.segment_source()

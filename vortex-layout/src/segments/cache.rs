@@ -203,83 +203,33 @@ mod tests {
     use crate::segments::SharedSegmentSource;
     use crate::segments::TestSegments;
 
-    struct RestrictedSource {
-        capability: RangeReadCapability,
-        data: Option<ByteBuffer>,
-    }
+    struct RestrictedSource;
 
     impl SegmentSource for RestrictedSource {
         fn range_read_capability(&self, _id: SegmentId) -> RangeReadCapability {
-            self.capability
+            RangeReadCapability::FullOnly
         }
 
         fn request(&self, _id: SegmentId) -> SegmentFuture {
-            let res = self
-                .data
-                .clone()
-                .map(BufferHandle::new_host)
-                .ok_or_else(|| vortex_err!("authentication failed"));
-            futures::future::ready(res).boxed()
-        }
-
-        fn request_range(&self, _id: SegmentId, range: std::ops::Range<usize>) -> SegmentFuture {
-            let res = self
-                .data
-                .as_ref()
-                .map(|b| BufferHandle::new_host(b.slice_unaligned(range)))
-                .ok_or_else(|| vortex_err!("authentication failed"));
-            futures::future::ready(res).boxed()
+            futures::future::ready(Err(vortex_err!("authentication failed"))).boxed()
         }
     }
 
     #[tokio::test]
-    async fn cache_bypasses_restricted_and_range_uncached_sources() -> VortexResult<()> {
+    async fn cache_cannot_mask_restricted_source_failures() -> VortexResult<()> {
         let id = SegmentId::from(0);
         let cache = Arc::new(MokaSegmentCache::new(1024));
         cache.put(id, ByteBuffer::from(vec![1, 2, 3])).await?;
-
-        let full_only = SegmentCacheSourceAdapter::new(
-            Arc::clone(&cache) as Arc<dyn SegmentCache>,
-            Arc::new(SharedSegmentSource::new(RestrictedSource {
-                capability: RangeReadCapability::FullOnly,
-                data: None,
-            })),
+        let source = SegmentCacheSourceAdapter::new(
+            cache,
+            Arc::new(SharedSegmentSource::new(RestrictedSource)),
         );
         assert_eq!(
-            full_only.range_read_capability(id),
+            source.range_read_capability(id),
             RangeReadCapability::FullOnly
         );
-        assert!(full_only.request(id).await.is_err());
-        assert!(full_only.request_range(id, 1..2).await.is_err());
-
-        let uncached_cache = Arc::new(MokaSegmentCache::new(1024));
-        let range_uncached = SegmentCacheSourceAdapter::new(
-            Arc::clone(&uncached_cache) as Arc<dyn SegmentCache>,
-            Arc::new(SharedSegmentSource::new(RestrictedSource {
-                capability: RangeReadCapability::RangeUncached,
-                data: Some(ByteBuffer::from(vec![10, 11, 12, 13])),
-            })),
-        );
-        assert_eq!(
-            range_uncached.range_read_capability(id),
-            RangeReadCapability::RangeUncached
-        );
-        assert_eq!(
-            range_uncached.request(id).await?.unwrap_host().as_slice(),
-            &[10, 11, 12, 13]
-        );
-        assert!(uncached_cache.get(id).await?.is_none());
-        uncached_cache
-            .put(id, ByteBuffer::from(vec![99; 4]))
-            .await?;
-        assert_eq!(
-            range_uncached
-                .request_range(id, 1..3)
-                .await?
-                .unwrap_host()
-                .as_slice(),
-            &[11, 12]
-        );
+        assert!(source.request(id).await.is_err());
+        assert!(source.request_range(id, 1..2).await.is_err());
         Ok(())
     }
 

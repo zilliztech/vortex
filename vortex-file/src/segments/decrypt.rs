@@ -109,7 +109,7 @@ impl SegmentSource for DecryptingSegmentSource {
 
     fn range_read_capability(&self, _id: SegmentId) -> RangeReadCapability {
         match self.0.cipher.algorithm() {
-            EncryptionAlgorithm::MilvusAesGcmCtr => RangeReadCapability::RangeUncached,
+            EncryptionAlgorithm::MilvusAesGcmCtr => RangeReadCapability::Plain,
             _ => RangeReadCapability::FullOnly,
         }
     }
@@ -314,7 +314,7 @@ mod tests {
         );
         assert_eq!(
             ctr.range_read_capability(SegmentId::from(0)),
-            RangeReadCapability::RangeUncached
+            RangeReadCapability::Plain
         );
 
         let unpolled = ctr.request_range(SegmentId::from(0), 10..26);

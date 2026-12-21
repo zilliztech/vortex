@@ -258,28 +258,23 @@ mod tests {
         });
         assert!(failing.request_range(id, 0..2).await.is_err());
 
-        // Plain and RangeUncached sources preserve direct inner `request_range` delegation.
-        for capability in [
-            RangeReadCapability::Plain,
-            RangeReadCapability::RangeUncached,
-        ] {
-            let range_count = Arc::new(AtomicUsize::new(0));
-            let direct = SharedSegmentSource::new(FullOnlyCountingSource {
-                buffer: Some(aligned.clone()),
-                full_requests: Arc::default(),
-                range_requests: Arc::clone(&range_count),
-                capability,
-            });
-            assert_eq!(
-                direct
-                    .request_range(id, 2..5)
-                    .await
-                    .unwrap()
-                    .unwrap_host()
-                    .as_slice(),
-                &[12, 13, 14]
-            );
-            assert_eq!(range_count.load(Ordering::SeqCst), 1);
-        }
+        // Plain sources preserve direct inner `request_range` delegation.
+        let plain_ranges = Arc::new(AtomicUsize::new(0));
+        let plain = SharedSegmentSource::new(FullOnlyCountingSource {
+            buffer: Some(aligned),
+            full_requests: Arc::default(),
+            range_requests: Arc::clone(&plain_ranges),
+            capability: RangeReadCapability::Plain,
+        });
+        assert_eq!(
+            plain
+                .request_range(id, 2..5)
+                .await
+                .unwrap()
+                .unwrap_host()
+                .as_slice(),
+            &[12, 13, 14]
+        );
+        assert_eq!(plain_ranges.load(Ordering::SeqCst), 1);
     }
 }

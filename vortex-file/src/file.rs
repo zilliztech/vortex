@@ -154,6 +154,10 @@ impl VortexFile {
     ///
     /// This may spawn a background I/O driver that will exit when the returned segment source
     /// is dropped.
+    ///
+    /// For encrypted files, this source returns plaintext. A cache wrapped around it can store
+    /// decrypted segments. Use [`crate::VortexOpenOptions::with_segment_cache`] to cache
+    /// ciphertext by default.
     pub fn segment_source(&self) -> Arc<dyn SegmentSource> {
         Arc::clone(&self.segment_source)
     }
