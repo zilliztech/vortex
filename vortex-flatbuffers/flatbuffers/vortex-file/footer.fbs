@@ -120,6 +120,20 @@ enum EncryptionAlgorithm: uint8 {
     /// little-endian uint32, the AAD prefix, `aad_file_unique`, and a module identifier that binds
     /// the ciphertext to its position in the file.
     AesGcm = 1,
+    /// Milvus extension (wire value 240): metadata segments (DType, Layout, Statistics, Footer)
+    /// use AES-GCM exactly as in `AesGcm`; data segments are stored as unauthenticated AES-CTR
+    /// ciphertext (zero per-segment overhead, exact plaintext length) so eligible sub-segment
+    /// range reads fetch only the requested byte span.
+    ///
+    /// Data key derivation uses HKDF-SHA256 with `salt = aad_file_unique` (16 bytes),
+    /// `ikm = key`, and `info = "milvus.vortex.aes_gcm_ctr.v1/data" || [key_len: u8] ||
+    /// u32_le(aad_prefix.len()) || aad_prefix` (with empty `aad_prefix`, `len = 0`, when
+    /// `requires_aad_prefix` is false), expanding to `K_data (key_len bytes) ||
+    /// iv_prefix (8 bytes)`. Each data segment `segment_id` uses `Ctr32BE` starting from 16-byte
+    /// initial IV `iv_prefix (8B) || u32_be(segment_id) || u32_be(1)`. Reading at byte offset
+    /// `offset` seeks `offset` bytes into that segment's keystream (equivalent to counter
+    /// `(offset / 16) + 1` and discarding the first `offset % 16` keystream bytes).
+    MilvusAesGcmCtr = 240,
 }
 
 /// Definition of an encryption scheme.
@@ -129,11 +143,14 @@ table EncryptionSpec {
     algorithm: EncryptionAlgorithm;
     /// Opaque bytes that identify the key to the reader's key retriever, e.g. a KMS key id.
     key_metadata: [ubyte];
-    /// Random per-file bytes included in the additional authenticated data of every segment, so
-    /// that encrypted segments cannot be swapped between files that share a key.
+    /// Random per-file bytes bound to the file: included in the additional authenticated data of
+    /// every AES-GCM segment so segments cannot be swapped between files that share a key, and
+    /// used as the per-file HKDF salt for `MilvusAesGcmCtr` data segments.
     aad_file_unique: [ubyte];
-    /// Whether the additional authenticated data starts with an application-defined prefix, e.g.
-    /// the file's path. The prefix is never stored in the file, so readers must supply it.
+    /// Whether the file is bound to an application-defined prefix, e.g. the file's path:
+    /// prepended to the additional authenticated data of every AES-GCM segment and included in the
+    /// HKDF `info` for `MilvusAesGcmCtr` data segments. The prefix is never stored in the file, so
+    /// readers must supply it.
     requires_aad_prefix: bool;
 }
 // [footer]

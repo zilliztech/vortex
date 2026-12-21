@@ -100,6 +100,7 @@ impl VortexFile {
                     .cipher(spec)
                     .await?
                     .ok_or_else(|| vortex_err!("Missing file encryption key"))?;
+                footer.verify_cipher_credentials(&cipher)?;
                 let segment_source =
                     decrypting_segment_source(source, cipher, &footer, plaintext_cache)?;
                 let reader_context = encrypted_reader_context(&segment_source);

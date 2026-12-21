@@ -1187,6 +1187,7 @@ dependencies = [
  "block-buffer 0.12.0",
  "crypto-common 0.2.2",
  "inout",
+ "zeroize",
 ]
 
 [[package]]
@@ -4216,6 +4217,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "7f24254aa9a54b5c858eaee2f5bccdb46aaf0e486a595ed5fd8f86ba55232a70"
 
 [[package]]
+name = "hkdf"
+version = "0.13.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "4aaa26c720c68b866f2c96ef5c1264b3e6f473fe5d4ce61cd44bbe913e553018"
+dependencies = [
+ "hmac",
+]
+
+[[package]]
 name = "hmac"
 version = "0.13.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4285,6 +4295,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9155a582abd142abc056962c29e3ce5ff2ad5469f4246b537ed42c5deba857da"
 dependencies = [
  "typenum",
+ "zeroize",
 ]
 
 [[package]]
@@ -9835,9 +9846,12 @@ dependencies = [
  "aes-gcm",
  "async-trait",
  "bytes",
+ "ctr",
+ "ctutils",
  "flatbuffers",
  "futures",
  "getrandom 0.4.2",
+ "hkdf",
  "itertools 0.14.0",
  "kanal",
  "moka",
@@ -9847,6 +9861,7 @@ dependencies = [
  "pin-project-lite",
  "prost 0.14.4",
  "rstest",
+ "sha2 0.11.0",
  "tokio",
  "tracing",
  "vortex-alp",

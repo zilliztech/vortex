@@ -18,14 +18,19 @@ pub type SegmentFuture = BoxFuture<'static, VortexResult<BufferHandle>>;
 /// Whole-segment vs. sub-segment read and outer-cache policy for a [`SegmentSource`].
 ///
 /// Sources returning [`Self::FullOnly`] require whole-segment reads (for example, to authenticate
-/// an entire encrypted segment before returning any slice). [`crate::segments::SegmentCacheSourceAdapter`]
-/// also bypasses generic outer caching for [`Self::FullOnly`] sources so unauthenticated cache hits
-/// cannot mask source authorization checks or store decrypted bytes in an outer ciphertext cache.
+/// an entire encrypted segment before returning any slice). Sources returning
+/// [`Self::RangeUncached`] support sub-segment range reads (for example, AES-CTR encrypted data
+/// segments) while still bypassing generic outer [`crate::segments::SegmentCacheSourceAdapter`]
+/// caching so unauthenticated cache hits cannot mask source authorization checks or store
+/// decrypted bytes in an outer ciphertext cache.
 #[derive(Debug, Clone, Copy, Eq, PartialEq)]
 pub enum RangeReadCapability {
     /// Use the normal range planner and allow outer [`crate::segments::SegmentCacheSourceAdapter`]
     /// caching.
     Plain,
+    /// Use the normal range planner for sub-segment reads, but bypass generic outer
+    /// [`crate::segments::SegmentCacheSourceAdapter`] caching.
+    RangeUncached,
     /// Skip sub-segment range planning, fetch the entire segment once, and bypass generic outer
     /// [`crate::segments::SegmentCacheSourceAdapter`] caching.
     FullOnly,
@@ -51,7 +56,8 @@ pub trait SegmentSource: 'static + Send + Sync {
     }
 }
 
-pub(super) fn slice_segment_future(
+#[doc(hidden)]
+pub fn slice_segment_future(
     future: SegmentFuture,
     id: SegmentId,
     range: Range<usize>,

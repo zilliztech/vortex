@@ -40,8 +40,10 @@ use vortex_session::VortexSession;
 use vortex_session::registry::ReadContext;
 
 use crate::encryption::EncryptedLayoutEncoding;
+use crate::encryption::EncryptionAlgorithm;
 use crate::encryption::EncryptionSpec;
-use crate::encryption::NONCE_TAG_LEN;
+use crate::encryption::SegmentCipher;
+use crate::encryption::VerifiedCredential;
 
 /// Captures the layout information of a Vortex file.
 #[derive(Debug, Clone)]
@@ -55,6 +57,12 @@ pub struct Footer {
     // The specs of the keys that encrypt data segments, the footer key's first. Empty if the file is
     // not encrypted.
     encryption_specs: Arc<[EncryptionSpec]>,
+    // In-memory credential fingerprint recorded after AES-GCM authentication of this footer (or at
+    // write time) so reopening a cached hybrid footer detects mismatched credentials without
+    // re-reading the physical footer. Never serialized; any hybrid footer reconstructed without
+    // this in-memory proof (e.g. from external metadata storage) has `None` and triggers physical
+    // footer verification on open.
+    verified_credential: Option<VerifiedCredential>,
     // The specific arrays used within the file, in the order they were registered.
     array_read_ctx: ReadContext,
     // The approximate size of the footer in bytes, used for caching and memory management.
@@ -75,6 +83,7 @@ impl Footer {
             statistics,
             segments_end,
             encryption_specs: Arc::from([]),
+            verified_credential: None,
             array_read_ctx,
             approx_byte_size: None,
         }
@@ -85,15 +94,57 @@ impl Footer {
         if !spec.is_encrypted() {
             vortex_bail!("Every encryption spec of the footer must encrypt");
         }
+        let min_len = spec.algorithm().data_segment_overhead();
         if self
             .segments
             .iter()
-            .any(|segment| (segment.length as usize) < NONCE_TAG_LEN)
+            .any(|segment| (segment.length as usize) < min_len)
         {
-            vortex_bail!("Encrypted data segment too short for nonce and tag");
+            vortex_bail!("Encrypted data segment too short for encryption overhead");
         }
         self.encryption_specs = Arc::from([spec]);
         Ok(self)
+    }
+
+    pub(crate) fn with_verified_credential(
+        mut self,
+        verified_credential: Option<VerifiedCredential>,
+    ) -> Self {
+        self.verified_credential = verified_credential;
+        self
+    }
+
+    /// Whether an externally supplied copy of this footer must fall back to reading and
+    /// authenticating the physical footer before decrypting data segments.
+    ///
+    /// Every public in-process constructor for an encrypted hybrid footer (`VortexWriter` and
+    /// `FooterDeserializer`) attaches a verified credential, so this fallback is a defensive
+    /// safeguard for unverified footers (such as future out-of-band/deserialized footers lacking
+    /// the non-serialized `verified_credential`). Because physical fallback discards the supplied
+    /// footer rather than trusting its schema, files written with
+    /// [`VortexWriteOptions::exclude_dtype`](crate::VortexWriteOptions::exclude_dtype) require an
+    /// explicit [`VortexOpenOptions::with_dtype`](crate::VortexOpenOptions::with_dtype) on that
+    /// path.
+    pub(crate) fn needs_physical_verification(&self) -> bool {
+        self.file_encryption()
+            .is_some_and(|spec| spec.algorithm() == EncryptionAlgorithm::MilvusAesGcmCtr)
+            && self.verified_credential.is_none()
+    }
+
+    /// Verify that `cipher` matches this footer's encryption spec and, for hybrid encryption
+    /// algorithms whose data segments carry no authentication tag, its GCM-authenticated
+    /// credentials.
+    pub(crate) fn verify_cipher_credentials(&self, cipher: &SegmentCipher) -> VortexResult<()> {
+        if self.file_encryption() != Some(cipher.spec()) {
+            vortex_bail!("Failed to verify encryption credentials against footer");
+        }
+        if cipher.algorithm() == EncryptionAlgorithm::MilvusAesGcmCtr
+            && (self.verified_credential.is_none()
+                || self.verified_credential != cipher.verified_credential())
+        {
+            vortex_bail!("Failed to verify encryption credentials against footer");
+        }
+        Ok(())
     }
 
     pub(crate) fn with_approx_byte_size(mut self, approx_byte_size: usize) -> Self {
@@ -167,6 +218,9 @@ impl Footer {
             .map(SegmentSpec::try_from)
             .try_collect()?;
 
+        let min_data_len = encryption_specs
+            .first()
+            .map_or(0, |spec| spec.algorithm().data_segment_overhead());
         let mut previous_end = 0;
         for segment in segments.iter() {
             // Since `segment.length` is non-negative, `offset < previous_end` checks both
@@ -174,8 +228,8 @@ impl Footer {
             if segment.offset < previous_end {
                 vortex_bail!("Unordered or overlapping Vortex data segments");
             }
-            if encrypted && (segment.length as usize) < NONCE_TAG_LEN {
-                vortex_bail!("Encrypted data segment too short for nonce and tag");
+            if (segment.length as usize) < min_data_len {
+                vortex_bail!("Encrypted data segment too short for encryption overhead");
             }
             previous_end = segment
                 .offset
@@ -189,6 +243,7 @@ impl Footer {
             statistics,
             segments_end: Some(previous_end),
             encryption_specs,
+            verified_credential: None,
             array_read_ctx,
             approx_byte_size: Some(approx_byte_size),
         })

@@ -3,20 +3,29 @@
 
 //! Segment-level encryption of Vortex files.
 //!
-//! Encryption operates on whole segments: data segments, and the dtype, layout, statistics, and
-//! footer segments referenced by the postscript. The postscript itself stays in plaintext, since
-//! it only records segment locations and the [`EncryptionSpec`] of each.
+//! Encryption covers data segments and the dtype, layout, statistics, and footer segments
+//! referenced by the postscript. The postscript itself stays in plaintext, since it only records
+//! segment locations and the [`EncryptionSpec`] of each.
 //!
 //! Writers configure a [`FileEncryption`] with a footer key. Keys are never written to the file.
 //! Each key's opaque key metadata is stored instead, so that readers configured with a
 //! [`FileDecryption`] can resolve the key again through a [`KeyRetriever`].
 //!
-//! Every segment, including the footer, is encrypted with the footer key, which also hides the
-//! schema.
+//! Metadata segments are encrypted directly with the footer key (hiding the schema), while data
+//! segments use either the footer key directly ([`EncryptionAlgorithm::AesGcm`]) or a per-file
+//! HKDF-derived AES-CTR key supporting sub-segment range decryption
+//! ([`EncryptionAlgorithm::MilvusAesGcmCtr`]).
 //!
-//! Segments are encrypted with AES-GCM. The additional authenticated data binds every segment to its
-//! file, through random per-file bytes, and to its position in the file, so that segments cannot
-//! be swapped without failing decryption. An optional AAD prefix additionally binds the file to an
+//! Metadata segments (dtype, layout, statistics, and footer) are always encrypted with AES-GCM.
+//! Under the default [`EncryptionAlgorithm::AesGcm`], data segments are also encrypted with
+//! AES-GCM so every modified segment fails decryption. Under
+//! [`EncryptionAlgorithm::MilvusAesGcmCtr`], data segments are encrypted with unauthenticated
+//! AES-CTR using a per-file HKDF-SHA256 derived key and deterministic IV so eligible sub-segment
+//! range reads can fetch only the needed byte span.
+//!
+//! For AES-GCM segments, the additional authenticated data binds each segment to its file, through
+//! random per-file bytes, and to its position in the file, so that segments cannot be swapped
+//! without failing decryption. An optional AAD prefix additionally binds the file to an
 //! application-defined identity, such as its path, so that a file cannot be replaced by another
 //! file encrypted with the same key. The prefix is not stored in the file, so readers must supply
 //! it.
@@ -25,8 +34,10 @@
 //!
 //! This crate supports single-key encrypted Vortex files without postscript user metadata (since
 //! `Postscript` user metadata is not supported in this release; the footer's authenticated
-//! postscript binding therefore encodes a zero user-metadata count). The reader authenticates every
-//! encrypted metadata and data segment before returning data.
+//! postscript binding therefore encodes a zero user-metadata count). Metadata segments are always
+//! authenticated with AES-GCM before use; data segments are authenticated under
+//! [`EncryptionAlgorithm::AesGcm`] and unauthenticated under
+//! [`EncryptionAlgorithm::MilvusAesGcmCtr`].
 //!
 //! ```rust
 //! use std::sync::Arc;
@@ -64,6 +75,7 @@
 //! or [`open_read`](crate::VortexOpenOptions::open_read).
 
 mod cipher;
+mod ctr;
 mod layout;
 mod resolver;
 mod strategy;
@@ -83,6 +95,7 @@ use vortex_flatbuffers::footer as fb;
 use zeroize::Zeroize;
 
 pub(crate) use self::cipher::*;
+pub(crate) use self::ctr::VerifiedCredential;
 pub(crate) use self::layout::*;
 pub(crate) use self::resolver::*;
 pub(crate) use self::strategy::*;
@@ -165,8 +178,10 @@ impl Debug for EncryptionKey {
 /// retrieved at most once per opened file and reused across the footer and data segments.
 /// Implementations must return an error if the key is unknown; retrieval failures fail the open,
 /// and a transient failure, such as an unavailable key management service, requires opening the
-/// file again. A wrong key is detected when the footer (or the first decrypted data segment when an
-/// external footer is supplied) fails AES-GCM authentication.
+/// file again. A wrong key is detected when the footer fails AES-GCM authentication (or, when an
+/// external footer is supplied, on the first decrypted data segment for
+/// [`EncryptionAlgorithm::AesGcm`] and during cached-footer credential verification for
+/// [`EncryptionAlgorithm::MilvusAesGcmCtr`]).
 ///
 /// The key metadata comes from the file, which may have been tampered with: only return keys
 /// that the file is allowed to be encrypted with, since a key that an attacker also holds lets
@@ -219,10 +234,10 @@ impl KeyConfig {
     /// [`KeyRetriever`] to resolve the key again, e.g. a key id in a key management service. It
     /// must not contain the key itself.
     ///
-    /// Every segment is encrypted with a random 96-bit nonce, so a key must not encrypt more than
-    /// about 2<sup>32</sup> segments across all files. Prefer a fresh key for every file, such as
-    /// a data key generated for the file and wrapped by a key management service, over one key
-    /// shared by many files.
+    /// Every AES-GCM segment is encrypted with a random 96-bit nonce, so a key must not exceed
+    /// about 2<sup>32</sup> AES-GCM segment encryptions across all files. Prefer a fresh key for
+    /// every file, such as a data key generated for the file and wrapped by a key management
+    /// service, over one key shared by many files.
     pub fn new(key: EncryptionKey, key_metadata: impl Into<Arc<[u8]>>) -> Self {
         Self {
             key,
@@ -302,8 +317,10 @@ impl FileEncryption {
         }
     }
 
-    /// Set the encryption algorithm. Defaults to, and currently only supports,
-    /// [`EncryptionAlgorithm::AesGcm`].
+    /// Set the encryption algorithm. Defaults to [`EncryptionAlgorithm::AesGcm`].
+    ///
+    /// Supported algorithms are [`EncryptionAlgorithm::AesGcm`] and
+    /// [`EncryptionAlgorithm::MilvusAesGcmCtr`].
     pub fn with_algorithm(mut self, algorithm: EncryptionAlgorithm) -> Self {
         self.algorithm = algorithm;
         self
@@ -413,6 +430,10 @@ impl FileDecryption {
     /// The plaintext entries do not use the keys of the ciphertext entries, so opens of the same
     /// file with and without this option can share a cache. For a plaintext entry, the cache gets
     /// the segment id with its top bit set.
+    ///
+    /// When enabled, segment and range reads check the plaintext cache before registering raw I/O
+    /// so warm cache hits avoid speculative reads and coalescing; cold misses therefore do not
+    /// eagerly register with the I/O coalescer before the cache lookup completes.
     pub fn with_plaintext_cache(mut self) -> Self {
         self.cache_plaintext = true;
         self
@@ -457,6 +478,15 @@ pub enum EncryptionAlgorithm {
     None,
     /// Every segment is encrypted with AES-GCM, which detects modified segments.
     AesGcm,
+    /// Metadata segments (`DType`, `Layout`, `Statistics`, `Footer`) are encrypted with AES-GCM;
+    /// data segments are encrypted with unauthenticated AES-CTR using a per-file HKDF-SHA256
+    /// derived key and deterministic IV.
+    ///
+    /// This allows eligible `FlatLayout` sub-segment range reads (for example, layouts written
+    /// with `FlatLayoutStrategy::with_inline_array_node(true)`) to fetch one read per eligible
+    /// contiguous data range instead of reading and authenticating the whole segment. Unlike
+    /// [`Self::AesGcm`], data-segment payload tampering is not cryptographically detected.
+    MilvusAesGcmCtr,
 }
 
 impl EncryptionAlgorithm {
@@ -465,6 +495,14 @@ impl EncryptionAlgorithm {
             vortex_bail!("EncryptionAlgorithm::None cannot be used to encrypt a file");
         }
         Ok(())
+    }
+
+    /// Extra bytes stored per data segment beyond its plaintext length.
+    pub(crate) fn data_segment_overhead(self) -> usize {
+        match self {
+            Self::None | Self::MilvusAesGcmCtr => 0,
+            Self::AesGcm => NONCE_TAG_LEN,
+        }
     }
 }
 
@@ -512,6 +550,7 @@ impl EncryptionSpec {
         let algorithm = match fb.algorithm() {
             fb::EncryptionAlgorithm::None => EncryptionAlgorithm::None,
             fb::EncryptionAlgorithm::AesGcm => EncryptionAlgorithm::AesGcm,
+            fb::EncryptionAlgorithm::MilvusAesGcmCtr => EncryptionAlgorithm::MilvusAesGcmCtr,
             other => vortex_bail!("Unsupported encryption algorithm {}", other.0),
         };
         let spec = Self {
@@ -528,7 +567,7 @@ impl EncryptionSpec {
         };
         if spec.is_encrypted() {
             if spec.aad_file_unique.len() != AAD_FILE_UNIQUE_LEN {
-                vortex_bail!("AES-GCM requires a 16-byte file identifier");
+                vortex_bail!("Encrypted file requires a 16-byte file identifier");
             }
         } else if spec != Self::plaintext() {
             vortex_bail!("Plaintext encryption spec has unexpected key or AAD parameters");
@@ -543,6 +582,7 @@ impl EncryptionSpec {
         let algorithm = match self.algorithm {
             EncryptionAlgorithm::None => fb::EncryptionAlgorithm::None,
             EncryptionAlgorithm::AesGcm => fb::EncryptionAlgorithm::AesGcm,
+            EncryptionAlgorithm::MilvusAesGcmCtr => fb::EncryptionAlgorithm::MilvusAesGcmCtr,
         };
         let key_metadata =
             (!self.key_metadata.is_empty()).then(|| fbb.create_vector(&self.key_metadata));

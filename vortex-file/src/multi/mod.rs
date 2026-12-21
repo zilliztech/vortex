@@ -531,27 +531,30 @@ mod tests {
     }
 
     #[rstest]
-    #[case::reopen_encrypted(true)]
-    #[case::cached_plaintext_in_mixed_mode(false)]
+    #[case::reopen_encrypted_gcm(Some(crate::encryption::EncryptionAlgorithm::AesGcm))]
+    #[case::reopen_encrypted_milvus_ctr(Some(
+        crate::encryption::EncryptionAlgorithm::MilvusAesGcmCtr
+    ))]
+    #[case::cached_plaintext_in_mixed_mode(None)]
     #[tokio::test]
     async fn decryption_isolates_the_session_footer_cache(
-        #[case] encrypted: bool,
+        #[case] algorithm: Option<crate::encryption::EncryptionAlgorithm>,
     ) -> VortexResult<()> {
         let session = test_session();
         let key = EncryptionKey::from([42; 32]);
-        let (enc, decryption) = if encrypted {
-            (
-                Some(FileEncryption::new(KeyConfig::new(
-                    key.clone(),
-                    b"k1".as_slice(),
-                ))),
+        let encrypted = algorithm.is_some();
+        let (enc, decryption) = match algorithm {
+            Some(alg) => (
+                Some(
+                    FileEncryption::new(KeyConfig::new(key.clone(), b"k1".as_slice()))
+                        .with_algorithm(alg),
+                ),
                 FileDecryption::new(Arc::new(key.clone())),
-            )
-        } else {
-            (
+            ),
+            None => (
                 None,
                 FileDecryption::new(Arc::new(key.clone())).with_plaintext_files_allowed(),
-            )
+            ),
         };
         let (bytes, _) = write_i32_file(&session, 1..4, enc, false).await?;
         let size = Some(bytes.len() as u64);
@@ -864,6 +867,65 @@ mod tests {
                 .build()
                 .await
                 .is_err()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn multi_file_reads_mixed_gcm_and_milvus_ctr_files_under_same_key() -> VortexResult<()> {
+        use crate::encryption::EncryptionAlgorithm;
+
+        let session = test_session();
+        let key = EncryptionKey::from([19; 32]);
+        let gcm_enc = FileEncryption::new(KeyConfig::new(key.clone(), b"k".as_slice()))
+            .with_algorithm(EncryptionAlgorithm::AesGcm);
+        let ctr_enc = FileEncryption::new(KeyConfig::new(key.clone(), b"k".as_slice()))
+            .with_algorithm(EncryptionAlgorithm::MilvusAesGcmCtr);
+
+        let (gcm_bytes, _) = write_i32_file(&session, 0..16, Some(gcm_enc), false).await?;
+        let (ctr_bytes, _) = write_i32_file(&session, 16..32, Some(ctr_enc), false).await?;
+        let (fs, reads) = MapFs::with_files(HashMap::from([
+            ("a_gcm.vortex".to_string(), gcm_bytes),
+            ("b_ctr.vortex".to_string(), ctr_bytes),
+        ]));
+
+        let dec = FileDecryption::new(Arc::new(key));
+        // Scan twice through the same session and verify cached footers eliminate footer I/O for
+        // both files (the first during `build()` and the second during `collect_scan()`).
+        let mut pass_totals = [0usize; 2];
+        for (pass, total) in pass_totals.iter_mut().enumerate() {
+            reads.store(0, Ordering::SeqCst);
+            let ds = MultiFileDataSource::new(session.clone())
+                .with_glob("*.vortex", Some(Arc::clone(&fs)))
+                .with_open_options({
+                    let dec = dec.clone();
+                    move |opts| {
+                        opts.with_initial_read_cache(false)
+                            .with_decryption(dec.clone())
+                    }
+                })
+                .build()
+                .await?;
+            let build_reads = reads.load(Ordering::SeqCst);
+            if pass == 0 {
+                assert!(build_reads > 0);
+            } else {
+                assert_eq!(build_reads, 0, "second build must reuse cached footer");
+            }
+
+            let scanned = collect_scan(&ds, ScanRequest::default()).await?;
+            *total = reads.load(Ordering::SeqCst);
+            let mut ctx = vortex_array::ExecutionCtx::new(vortex_array::array_session());
+            let mut values = scanned
+                .execute::<PrimitiveArray>(&mut ctx)?
+                .as_slice::<i32>()
+                .to_vec();
+            values.sort_unstable();
+            assert_eq!(values, (0..32).collect::<Vec<i32>>());
+        }
+        assert!(
+            pass_totals[1] + 2 <= pass_totals[0],
+            "second scan must reuse cached footers for both files: {pass_totals:?}"
         );
         Ok(())
     }

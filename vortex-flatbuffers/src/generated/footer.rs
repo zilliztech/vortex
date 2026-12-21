@@ -100,12 +100,13 @@ impl ::flatbuffers::SimpleToVerifyInSlice for CompressionScheme {}
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
 pub const ENUM_MIN_ENCRYPTION_ALGORITHM: u8 = 0;
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
-pub const ENUM_MAX_ENCRYPTION_ALGORITHM: u8 = 1;
+pub const ENUM_MAX_ENCRYPTION_ALGORITHM: u8 = 240;
 #[deprecated(since = "2.0.0", note = "Use associated constants instead. This will no longer be generated in 2021.")]
 #[allow(non_camel_case_types)]
-pub const ENUM_VALUES_ENCRYPTION_ALGORITHM: [EncryptionAlgorithm; 2] = [
+pub const ENUM_VALUES_ENCRYPTION_ALGORITHM: [EncryptionAlgorithm; 3] = [
   EncryptionAlgorithm::None,
   EncryptionAlgorithm::AesGcm,
+  EncryptionAlgorithm::MilvusAesGcmCtr,
 ];
 
 /// The key length (16, 24, or 32 bytes) selects AES-128, AES-192, or AES-256.
@@ -121,18 +122,34 @@ impl EncryptionAlgorithm {
   /// little-endian uint32, the AAD prefix, `aad_file_unique`, and a module identifier that binds
   /// the ciphertext to its position in the file.
   pub const AesGcm: Self = Self(1);
+  /// Milvus extension (wire value 240): metadata segments (DType, Layout, Statistics, Footer)
+  /// use AES-GCM exactly as in `AesGcm`; data segments are stored as unauthenticated AES-CTR
+  /// ciphertext (zero per-segment overhead, exact plaintext length) so eligible sub-segment
+  /// range reads fetch only the requested byte span.
+  ///
+  /// Data key derivation uses HKDF-SHA256 with `salt = aad_file_unique` (16 bytes),
+  /// `ikm = key`, and `info = "milvus.vortex.aes_gcm_ctr.v1/data" || [key_len: u8] ||
+  /// u32_le(aad_prefix.len()) || aad_prefix` (with empty `aad_prefix`, `len = 0`, when
+  /// `requires_aad_prefix` is false), expanding to `K_data (key_len bytes) ||
+  /// iv_prefix (8 bytes)`. Each data segment `segment_id` uses `Ctr32BE` starting from 16-byte
+  /// initial IV `iv_prefix (8B) || u32_be(segment_id) || u32_be(1)`. Reading at byte offset
+  /// `offset` seeks `offset` bytes into that segment's keystream (equivalent to counter
+  /// `(offset / 16) + 1` and discarding the first `offset % 16` keystream bytes).
+  pub const MilvusAesGcmCtr: Self = Self(240);
 
   pub const ENUM_MIN: u8 = 0;
-  pub const ENUM_MAX: u8 = 1;
+  pub const ENUM_MAX: u8 = 240;
   pub const ENUM_VALUES: &'static [Self] = &[
     Self::None,
     Self::AesGcm,
+    Self::MilvusAesGcmCtr,
   ];
   /// Returns the variant's name or "" if unknown.
   pub fn variant_name(self) -> Option<&'static str> {
     match self {
       Self::None => Some("None"),
       Self::AesGcm => Some("AesGcm"),
+      Self::MilvusAesGcmCtr => Some("MilvusAesGcmCtr"),
       _ => None,
     }
   }
@@ -1368,8 +1385,9 @@ impl<'a> EncryptionSpec<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u8>>>(EncryptionSpec::VT_KEY_METADATA, None)}
   }
-  /// Random per-file bytes included in the additional authenticated data of every segment, so
-  /// that encrypted segments cannot be swapped between files that share a key.
+  /// Random per-file bytes bound to the file: included in the additional authenticated data of
+  /// every AES-GCM segment so segments cannot be swapped between files that share a key, and
+  /// used as the per-file HKDF salt for `MilvusAesGcmCtr` data segments.
   #[inline]
   pub fn aad_file_unique(&self) -> Option<::flatbuffers::Vector<'a, u8>> {
     // Safety:
@@ -1377,8 +1395,10 @@ impl<'a> EncryptionSpec<'a> {
     // which contains a valid value in this slot
     unsafe { self._tab.get::<::flatbuffers::ForwardsUOffset<::flatbuffers::Vector<'a, u8>>>(EncryptionSpec::VT_AAD_FILE_UNIQUE, None)}
   }
-  /// Whether the additional authenticated data starts with an application-defined prefix, e.g.
-  /// the file's path. The prefix is never stored in the file, so readers must supply it.
+  /// Whether the file is bound to an application-defined prefix, e.g. the file's path:
+  /// prepended to the additional authenticated data of every AES-GCM segment and included in the
+  /// HKDF `info` for `MilvusAesGcmCtr` data segments. The prefix is never stored in the file, so
+  /// readers must supply it.
   #[inline]
   pub fn requires_aad_prefix(&self) -> bool {
     // Safety:
